@@ -4,24 +4,19 @@
 // For communicating with Firebase
 const { initializeApp, cert } = require("firebase-admin/app");
 
-// This gives us access to Firebase's messaging service
+// Access Firebase messaging service
 const { getMessaging } = require("firebase-admin/messaging");
 
-// NEW: Built-in Node.js modules for creating an HTTP server
+// Built-in Node.js modules
 const http = require("http");
 const path = require("path");
 
-// Fetching environment variables from .env
+// Fetch environment variables from .env
 require("dotenv").config({
   path: path.join(__dirname, ".env")
 });
 
-// Checking whether important environment variables exist
-console.log("Private key exists:", !!process.env.PRIVATE_KEY);
-console.log("Client email exists:", !!process.env.CLIENT_EMAIL);
-console.log("FCM token exists:", !!process.env.FCM_TOKEN);
-
-// NEW: Check that required environment variables exist
+// Check required environment variables
 if (
   !process.env.PRIVATE_KEY ||
   !process.env.CLIENT_EMAIL ||
@@ -30,6 +25,16 @@ if (
 ) {
   throw new Error("Missing required environment variables.");
 }
+
+// NEW: Define dashboard origins allowed to connect
+// Separate multiple origins with commas in Render Environment Variables
+const allowedOrigins = (process.env.DASHBOARD_ORIGINS || "")
+  .split(",")
+  .map(origin => origin.trim())
+  .filter(Boolean);
+
+// NEW: Store connected dashboard browsers
+const dashboardClients = [];
 
 // Initialize Firebase
 initializeApp({
@@ -40,8 +45,7 @@ initializeApp({
   })
 });
 
-// NEW: Function for sending notifications
-// Allows us to send different messages instead of using fixed text
+// Function for sending notifications through Firebase
 const sendNotification = async (title, body) => {
   const message = {
     notification: {
@@ -54,90 +58,251 @@ const sendNotification = async (title, body) => {
   return await getMessaging().send(message);
 };
 
+// NEW: Broadcast an event to all connected dashboards
+const broadcastNotification = (data) => {
+
+  const notification = {
+    title: data.title,
+    body: data.body,
+    bot: data.bot || "Unknown bot",
+    timestamp: new Date().toISOString()
+  };
+
+  dashboardClients.forEach(client => {
+    client.write(`data: ${JSON.stringify(notification)}\n\n`);
+  });
+
+  console.log(
+    `Dashboard notification broadcast to ${dashboardClients.length} browser(s).`
+  );
+};
+
 // NEW: Create an HTTP server
 const server = http.createServer(async (req, res) => {
 
-  // NEW: Allow requests to check whether the server is running
+  const origin = req.headers.origin;
+
+  // NEW: Check whether a browser origin is allowed
+  const originAllowed = !origin || allowedOrigins.includes(origin);
+
+  // NEW: Set CORS headers for permitted browser origins
+  if (origin && originAllowed) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+
+  // NEW: Handle browser preflight requests
+  if (req.method === "OPTIONS") {
+    if (!originAllowed) {
+      res.writeHead(403);
+      return res.end();
+    }
+
+    res.writeHead(204, {
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization"
+    });
+
+    return res.end();
+  }
+
+  // Check whether the server is online
   if (req.method === "GET" && req.url === "/") {
-    res.writeHead(200, { "Content-Type": "application/json" });
+    res.writeHead(200, {
+      "Content-Type": "application/json"
+    });
+
     return res.end(JSON.stringify({
       status: "online",
       message: "FreshPie Lab Bots is running"
     }));
   }
 
-  // NEW: Only accept POST requests to /notify
+  // NEW: Dashboard SSE connection
+  if (req.method === "GET" && req.url === "/events") {
+
+    // Only allow configured dashboard origins
+    if (!origin || !originAllowed) {
+      res.writeHead(403, {
+        "Content-Type": "application/json"
+      });
+
+      return res.end(JSON.stringify({
+        error: "Dashboard origin not allowed"
+      }));
+    }
+
+    // Tell the browser this is an SSE connection
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no"
+    });
+
+    // Send an initial connection message
+    res.write("event: connected\n");
+    res.write('data: {"status":"connected"}\n\n');
+
+    // Add this browser to our connected clients
+    dashboardClients.push(res);
+
+    console.log(
+      `Dashboard connected. Total clients: ${dashboardClients.length}`
+    );
+
+    // Remove the browser when it disconnects
+    req.on("close", () => {
+
+      const index = dashboardClients.indexOf(res);
+
+      if (index !== -1) {
+        dashboardClients.splice(index, 1);
+      }
+
+      console.log(
+        `Dashboard disconnected. Total clients: ${dashboardClients.length}`
+      );
+    });
+
+    return;
+  }
+
+  // Only accept POST requests to /notify
   if (req.method !== "POST" || req.url !== "/notify") {
-    res.writeHead(404, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({ error: "Route not found" }));
-  }
-
-  // NEW: Protect the notification endpoint with an API key
-  if (req.headers.authorization !== `Bearer ${process.env.BOT_API_KEY}`) {
-    res.writeHead(401, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({ error: "Unauthorized" }));
-  }
-
-  try {
-    // NEW: Receive the data sent by another bot
-    let requestBody = "";
-
-    req.on("data", chunk => {
-      requestBody += chunk;
-
-      // NEW: Limit request size to 10 KB
-      if (requestBody.length > 10 * 1024) {
-        req.destroy();
-      }
+    res.writeHead(404, {
+      "Content-Type": "application/json"
     });
 
-    req.on("end", async () => {
-      try {
-        const data = JSON.parse(requestBody);
+    return res.end(JSON.stringify({
+      error: "Route not found"
+    }));
+  }
 
-        // NEW: Use the title and body supplied by the requesting bot
-        if (
-          typeof data.title !== "string" ||
-          typeof data.body !== "string" ||
-          !data.title.trim() ||
-          !data.body.trim()
-        ) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          return res.end(JSON.stringify({
-            error: "A title and body are required"
-          }));
-        }
+  // Reject requests from unapproved browser origins
+  if (!originAllowed) {
+    res.writeHead(403, {
+      "Content-Type": "application/json"
+    });
 
-        // NEW: Send the notification through Firebase
-        const response = await sendNotification(data.title, data.body);
+    return res.end(JSON.stringify({
+      error: "Origin not allowed"
+    }));
+  }
 
-        console.log("Successfully sent notification:", response);
+  // Protect the notification endpoint with an API key
+  if (
+    req.headers.authorization !==
+    `Bearer ${process.env.BOT_API_KEY}`
+  ) {
+    res.writeHead(401, {
+      "Content-Type": "application/json"
+    });
 
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          success: true,
-          messageId: response
+    return res.end(JSON.stringify({
+      error: "Unauthorized"
+    }));
+  }
+
+  // Receive data sent by another bot
+  let requestBody = "";
+  let tooLarge = false;
+
+  req.on("data", chunk => {
+
+    requestBody += chunk;
+
+    // Limit request size to 10 KB
+    if (requestBody.length > 10 * 1024) {
+      tooLarge = true;
+      res.writeHead(413, {
+        "Content-Type": "application/json"
+      });
+
+      res.end(JSON.stringify({
+        error: "Request body too large"
+      }));
+
+      req.destroy();
+    }
+  });
+
+  req.on("end", async () => {
+
+    if (tooLarge || res.writableEnded) return;
+
+    try {
+
+      const data = JSON.parse(requestBody);
+
+      // Validate notification data
+      if (
+        typeof data.title !== "string" ||
+        typeof data.body !== "string" ||
+        !data.title.trim() ||
+        !data.body.trim()
+      ) {
+        res.writeHead(400, {
+          "Content-Type": "application/json"
+        });
+
+        return res.end(JSON.stringify({
+          error: "A title and body are required"
         }));
-
-      } catch (error) {
-        console.log("Notification error:", error.message);
-
-        if (!res.headersSent) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "Invalid request or sending failed" }));
-        }
       }
-    });
 
-  } catch (error) {
-    console.log("Server error:", error.message);
-  }
+      // Send notification through Firebase
+      const response = await sendNotification(
+        data.title,
+        data.body
+      );
+
+      console.log("Successfully sent FCM notification:", response);
+
+      // NEW: Also broadcast the notification to connected dashboards
+      broadcastNotification(data);
+
+      res.writeHead(200, {
+        "Content-Type": "application/json"
+      });
+
+      res.end(JSON.stringify({
+        success: true,
+        messageId: response,
+        dashboardClients: dashboardClients.length
+      }));
+
+    } catch (error) {
+
+      console.log("Notification error:", error.message);
+
+      if (!res.headersSent) {
+        res.writeHead(400, {
+          "Content-Type": "application/json"
+        });
+
+        res.end(JSON.stringify({
+          error: "Invalid request or notification sending failed"
+        }));
+      }
+    }
+  });
 });
 
-// NEW: Render provides the PORT environment variable
-// The server must listen on this port and bind to 0.0.0.0
+// NEW: Send periodic heartbeats to connected dashboards
+// This helps keep connections active and detect broken connections
+setInterval(() => {
+
+  dashboardClients.forEach(client => {
+    client.write(": heartbeat\n\n");
+  });
+
+}, 25000);
+
+// Render provides the PORT environment variable
 const PORT = process.env.PORT || 3000;
 
+// Start the server
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`FreshPie Lab Bots server running on port ${PORT}`);
 });
