@@ -1,0 +1,12 @@
+{
+  "name": "freshpie-bots",
+  "version": "1.0.0",
+  "main": "leafnotify.js",
+  "scripts": {
+    "start": "node leafnotify.js"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "firebase-admin": "^14.7.0"
+  }
+}
